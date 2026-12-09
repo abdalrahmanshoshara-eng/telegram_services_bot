@@ -40,6 +40,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import unquote, urlparse
+from services.pass_break import PassBreakError, pass_break
+from services.rar_extract import RarExtractError, extract_rar_to_zip
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_DIR))
@@ -371,6 +373,27 @@ def _run_word_to_excel(job: Job) -> dict:
     )
 
 
+# def _run_pass_break(job: Job) -> dict:
+#     out = job.out("my_tool_output.pdf")
+#     count = pass_break(job.source(), out)
+#     return result(download=out, summary={"العناصر المعالجة": count})
+
+def _run_pass_break(job: Job) -> dict:
+    out = job.out("my_tool_output.pdf")
+    password = pass_break(
+        job.source(),
+        out,
+        min_len=6,
+        max_len=10,
+    )
+    return result(download=out, summary={"كلمة المرور": password})
+
+
+def _run_extract_rar(job: Job) -> dict:
+    out = job.out("extracted.zip")
+    count = extract_rar_to_zip(job.source(), out)
+    return result(download=out, summary={"عدد الملفات": count})
+
 # What the page renders for each service: the upload field and extra inputs.
 FORMS: dict[str, dict] = {
     "format_word": {"files": {"accept": ".docx", "label": "ملف Word"}},
@@ -587,6 +610,8 @@ FORMS: dict[str, dict] = {
             "label": "ملفات Word بصيغة DOCX (كل ملف صف في Excel)",
         }
     },
+    "pass_break": {"files": {"accept": ".rar", "label": "ملف rar"}},
+    "extract_rar": {"files": {"accept": ".rar", "label": "أرشيف RAR"}},
 }
 
 RUNNERS = {
@@ -612,6 +637,8 @@ RUNNERS = {
     "pptx_deck": _run_pptx_deck,
     "colornote_to_html": _run_colornote,
     "word_to_excel": _run_word_to_excel,
+    "pass_break": _run_pass_break,
+    "extract_rar": _run_extract_rar,
 }
 
 NEEDS_GEMINI = {"text_editor", "voice_to_formal", "pptx_deck"}

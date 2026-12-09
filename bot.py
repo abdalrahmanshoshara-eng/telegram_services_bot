@@ -93,6 +93,8 @@ from services.office_to_pdf import (
     office_to_pdf,
 )
 from services.word_to_excel import WordToExcelError, word_files_to_excel
+from services.pass_break import PassBreakError, pass_break
+from services.rar_extract import RarExtractError, extract_rar_to_zip
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -614,6 +616,16 @@ async def process_single_file(message, context, job: dict, meta: dict) -> None:
                         f"المكررة المحذوفة: {summary['duplicate_rows']} | "
                         f"الخلايا المنظفة: {summary['trimmed_cells']}"
                     )
+                elif service_id == "pass_break":
+                    output = root / "pass_break_output.rar"
+                    await status.edit_text("⏳ جارٍ تنفيذ الأداة...")
+                    count = await run_blocking(pass_break, source, output)
+                    caption = f"✅ تمت المعالجة ({count} عنصر)."
+                elif service_id == "extract_rar":
+                    output = root / "extracted.zip"
+                    await status.edit_text("⏳ جارٍ فك الأرشيف...")
+                    count = await run_blocking(extract_rar_to_zip, source, output)
+                    caption = f"✅ تم فك الأرشيف، وعدد الملفات: {count}."
                 else:
                     raise ServiceInputError("الخدمة المحددة لا تعالج ملفًا مباشرًا.")
             await send_result(message, output, caption)
@@ -1442,6 +1454,8 @@ async def on_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "split_excel": {".xlsx"},
             "pptx_deck": {".pdf", ".docx"},
             "voice_to_formal": set(VOICE_SUFFIXES),
+            "pass_break": {".rar"},
+            "extract_rar": {".rar"},
         }
         if service_id == "office_to_pdf" and meta["suffix"] in OFFICE_LEGACY_SUFFIXES:
             raise ServiceInputError(
