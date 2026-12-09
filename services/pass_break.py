@@ -2,6 +2,7 @@ from pathlib import Path
 import hashlib
 import shutil
 import subprocess
+import threading
 import time
 
 KNOWN_PASSWORDS: list[str] = [
@@ -33,6 +34,10 @@ COMMON_SUFFIXES: list[str] = [
 
 
 class PassBreakError(RuntimeError):
+    pass
+
+
+class PassCancelledError(PassBreakError):
     pass
 
 
@@ -171,6 +176,8 @@ def _check_hashcat_show(
         cwd=str(Path(hashcat_bin).parent),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     for line in proc.stdout.splitlines():
@@ -181,17 +188,21 @@ def _check_hashcat_show(
     return None
 
 
-def _build_session_paths(destination_path: Path, hash_payload: str) -> tuple[str, Path, Path]:
+def _build_stage_session_paths(
+    destination_path: Path,
+    hash_payload: str,
+    stage_tag: str,
+) -> tuple[str, Path, Path, Path]:
     base_dir = destination_path.parent if destination_path.suffix else destination_path
     sessions_root = base_dir / "hashcat_sessions"
     digest_id = hashlib.sha256(hash_payload.encode("utf-8")).hexdigest()[:12]
-    session_name = f"rar_{digest_id}"
-    session_dir = sessions_root / session_name
+    session_dir = sessions_root / f"rar_{digest_id}"
     session_dir.mkdir(parents=True, exist_ok=True)
 
+    session_name = f"rar_{digest_id}_{stage_tag}"
     restore_file = session_dir / f"{session_name}.restore"
     pot_file = session_dir / "hashcat.potfile"
-    return session_name, restore_file, pot_file
+    return session_name, restore_file, pot_file, session_dir
 
 
 def _build_hashcat_cmd(
@@ -220,24 +231,75 @@ def _build_hashcat_cmd(
     return cmd
 
 
+def _stop_process(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+
+
 def _run_hashcat_cmd(
     cmd: list[str],
     timeout: float,
     cwd: str,
+    cancel_event: threading.Event | None = None,
+    on_popen=None,
 ) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.run(
+    if cancel_event is not None and cancel_event.is_set():
+        raise PassCancelledError("تم إيقاف العملية بناءً على طلب المستخدم.")
+
+    proc = subprocess.Popen(
         cmd,
         cwd=cwd,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        timeout=timeout,
-        check=False,
+        encoding="utf-8",
+        errors="replace",
     )
-    if proc.stdout.strip():
-        print(f"[HASHCAT STDOUT] {proc.stdout.strip()}", flush=True)
-    if proc.stderr.strip():
-        print(f"[HASHCAT STDERR] {proc.stderr.strip()}", flush=True)
-    return proc
+    if callable(on_popen):
+        on_popen(proc)
+
+    deadline = time.perf_counter() + timeout
+    stdout_chunks: list[str] = []
+    stderr_chunks: list[str] = []
+
+    try:
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                _stop_process(proc)
+                raise PassCancelledError("تم إيقاف العملية بناءً على طلب المستخدم.")
+
+            if time.perf_counter() >= deadline:
+                _stop_process(proc)
+                raise subprocess.TimeoutExpired(cmd, timeout)
+
+            time.sleep(0.2)
+
+        out_txt, err_txt = proc.communicate(timeout=2)
+        if out_txt:
+            stdout_chunks.append(out_txt)
+        if err_txt:
+            stderr_chunks.append(err_txt)
+    finally:
+        if callable(on_popen):
+            on_popen(None)
+
+    stdout_str = "".join(stdout_chunks)
+    stderr_str = "".join(stderr_chunks)
+    if stdout_str.strip():
+        print(f"[HASHCAT STDOUT] {stdout_str.strip()}", flush=True)
+    if stderr_str.strip():
+        print(f"[HASHCAT STDERR] {stderr_str.strip()}", flush=True)
+
+    return subprocess.CompletedProcess(cmd, proc.returncode or 0, stdout_str, stderr_str)
 
 
 def pass_break(
@@ -259,8 +321,13 @@ def pass_break(
     max_seconds: float | None = 300.0,
     rar2john_cmd: str | None = None,
     hashcat_cmd: str | None = None,
+    cancel_event: threading.Event | None = None,
+    on_popen=None,
 ) -> str:
     _ = (workers, batch_size, read_bytes, log_every, log_each_attempt, max_attempts)
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise PassCancelledError("تم إيقاف العملية بناءً على طلب المستخدم.")
 
     source_path = Path(source)
     destination_path = Path(destination)
@@ -322,6 +389,9 @@ def pass_break(
             if item not in candidates:
                 candidates.append(item)
 
+    if cancel_event is not None and cancel_event.is_set():
+        raise PassCancelledError("تم إيقاف العملية بناءً على طلب المستخدم.")
+
     total_budget = float(max_seconds) if max_seconds is not None else 300.0
     start_time = time.perf_counter()
 
@@ -331,6 +401,8 @@ def pass_break(
         cwd=rar2john_cwd,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
 
@@ -345,8 +417,9 @@ def pass_break(
         )
         raise PassBreakError(f"تعذر استخراج بيانات الأرشيف: {err_msg}")
 
-    session_name, restore_file, pot_file = _build_session_paths(destination_path, hash_payload)
-    session_dir = restore_file.parent
+    s1_name, s1_restore, pot_file, session_dir = _build_stage_session_paths(
+        destination_path, hash_payload, "s1"
+    )
     hash_file = session_dir / "target.hash"
     words_file = session_dir / "wordlist.txt"
 
@@ -354,13 +427,13 @@ def pass_break(
     words_file.write_text("\n".join(candidates) + "\n", encoding="utf-8")
 
     print(
-        f"[LOG] Extracted RAR hash for Hashcat (mode={hash_mode}, session={session_name}).",
+        f"[LOG] Extracted RAR hash for Hashcat (mode={hash_mode}, base_session=rar_{hashlib.sha256(hash_payload.encode('utf-8')).hexdigest()[:12]}).",
         flush=True,
     )
 
-    # المرحلة 1: فحص قائمة الكلمات (-a 0) مع دعم --restore
+    # المرحلة 1: فحص قائمة الكلمات (-a 0) مع دعم --restore الخاص بالمرحلة الأولى
     print(
-        f"[LOG] Stage 1 (Hashcat Wordlist -a 0): testing {len(candidates)} candidates on GPU...",
+        f"[LOG] Stage 1 (Hashcat Wordlist -a 0): testing {len(candidates)} candidates...",
         flush=True,
     )
     remaining = max(1.0, total_budget - (time.perf_counter() - start_time))
@@ -368,13 +441,19 @@ def pass_break(
         cmd_s1 = _build_hashcat_cmd(
             hashcat_bin=hashcat_bin,
             hash_mode=hash_mode,
-            session_name=session_name,
-            restore_file=restore_file,
+            session_name=s1_name,
+            restore_file=s1_restore,
             pot_file=pot_file,
             hash_file=hash_file,
             stage_args=["-a", "0", str(words_file)],
         )
-        _run_hashcat_cmd(cmd_s1, timeout=remaining, cwd=hashcat_cwd)
+        _run_hashcat_cmd(
+            cmd_s1,
+            timeout=remaining,
+            cwd=hashcat_cwd,
+            cancel_event=cancel_event,
+            on_popen=on_popen,
+        )
     except subprocess.TimeoutExpired:
         print("[LOG] Stage 1 timed out.", flush=True)
 
@@ -384,38 +463,50 @@ def pass_break(
         print(f"[LOG] Found in Stage 1: '{found}' in {elapsed:.2f}s", flush=True)
         return found
 
-    # المرحلة 2: التخمين بالقناع (-a 3) على GPU مع دعم --restore
+    # المرحلة 2: التخمين بالقناع (-a 3) لكل طول مع جلسة وملف restore مستقل لكل طول
     if use_bruteforce:
         token, extra_args = _mask_token_for_charset(charset)
         print(
-            f"[LOG] Stage 2 (Hashcat Mask -a 3 on GPU): lengths {min_len}..{max_len} using {token}...",
+            f"[LOG] Stage 2 (Hashcat Mask -a 3): lengths {min_len}..{max_len} using {token}...",
             flush=True,
         )
 
         for length in range(min_len, max_len + 1):
+            if cancel_event is not None and cancel_event.is_set():
+                raise PassCancelledError("تم إيقاف العملية بناءً على طلب المستخدم.")
+
             remaining = total_budget - (time.perf_counter() - start_time)
             if remaining <= 0:
                 raise PassBreakError(
                     f"انتهت المهلة الزمنية ({total_budget:.0f}s) قبل إتمام البحث."
                 )
 
+            len_session_name, len_restore_file, _, _ = _build_stage_session_paths(
+                destination_path, hash_payload, f"len{length}"
+            )
             mask = token * length
             cmd_s2 = _build_hashcat_cmd(
                 hashcat_bin=hashcat_bin,
                 hash_mode=hash_mode,
-                session_name=session_name,
-                restore_file=restore_file,
+                session_name=len_session_name,
+                restore_file=len_restore_file,
                 pot_file=pot_file,
                 hash_file=hash_file,
                 stage_args=["-a", "3", *extra_args, mask],
             )
             print(
-                f"[LOG] GPU Brute-Force length={length} (mask={mask}) | remaining={remaining:.1f}s",
+                f"[LOG] Hashcat Brute-Force length={length} (mask={mask}) | remaining={remaining:.1f}s",
                 flush=True,
             )
 
             try:
-                _run_hashcat_cmd(cmd_s2, timeout=remaining, cwd=hashcat_cwd)
+                _run_hashcat_cmd(
+                    cmd_s2,
+                    timeout=remaining,
+                    cwd=hashcat_cwd,
+                    cancel_event=cancel_event,
+                    on_popen=on_popen,
+                )
             except subprocess.TimeoutExpired:
                 found = _check_hashcat_show(
                     hashcat_bin, hash_mode, hash_file, pot_file, hash_payload

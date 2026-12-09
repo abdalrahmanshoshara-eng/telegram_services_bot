@@ -40,11 +40,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import unquote, urlparse
-from services.pass_break import PassBreakError, pass_break
-from services.rar_extract import RarExtractError, extract_rar_to_zip
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_DIR))
+from services.pass_break import pass_break, PassBreakError, PassCancelledError
+
+import threading
+
+ACTIVE_JOBS: dict[str, dict] = {}
+ACTIVE_JOBS_LOCK = threading.Lock()
 
 # Only meaningful inside the container; Docker reads them, the services do not.
 _CONTAINER_ONLY = {"BOT_MEMORY_LIMIT", "BOT_CPU_LIMIT"}
@@ -136,6 +140,8 @@ class Job:
     work: Path
     files: list[tuple[str, Path]]
     params: dict[str, str]
+    job_id: str = ""
+    cancel_event: threading.Event | None = None
 
     def text(self, key: str, default: str = "") -> str:
         return (self.params.get(key) or default).strip()
@@ -378,21 +384,71 @@ def _run_word_to_excel(job: Job) -> dict:
 #     count = pass_break(job.source(), out)
 #     return result(download=out, summary={"العناصر المعالجة": count})
 
+# def _run_pass_break(job: Job) -> dict:
+#     out = job.out("my_tool_output.pdf")
+#     password = pass_break(
+#         job.source(),
+#         out,
+#         min_len=6,
+#         max_len=10,
+#     )
+#     return result(download=out, summary={"كلمة المرور": password})
+
+# def _is_enabled(job: Job, key: str, default: bool = False) -> bool:
+#     if key not in job.params:
+#         return default
+#     return job.text(key).lower() in {"1", "true", "on", "yes"}
+
+
+def _is_enabled(job: Job, key: str, default: bool = False) -> bool:
+    if key not in job.params:
+        return default
+    return job.text(key).lower() in {"1", "true", "on", "yes"}
+
+
 def _run_pass_break(job: Job) -> dict:
     out = job.out("my_tool_output.pdf")
+
+    min_len = job.number("min_len", 6)
+    max_len = job.number("max_len", 10)
+    if min_len < 1 or max_len < min_len:
+        raise ValueError("تأكد أن min_len لا يقل عن 1 وأن max_len أكبر من أو يساوي min_len.")
+
+    parts: list[str] = []
+    if _is_enabled(job, "use_lower", True):
+        parts.append("abcdefghijklmnopqrstuvwxyz")
+    if _is_enabled(job, "use_upper", False):
+        parts.append("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    if _is_enabled(job, "use_digits", True):
+        parts.append("0123456789")
+    if _is_enabled(job, "use_symbols", False):
+        parts.append("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
+
+    if not parts:
+        raise ValueError("اختر نوع محارف واحد على الأقل.")
+
+    def _set_proc(proc):
+        if not job.job_id:
+            return
+        with ACTIVE_JOBS_LOCK:
+            if job.job_id in ACTIVE_JOBS:
+                ACTIVE_JOBS[job.job_id]["proc"] = proc
+
     password = pass_break(
         job.source(),
         out,
-        min_len=6,
-        max_len=10,
+        min_len=min_len,
+        max_len=max_len,
+        charset="".join(parts),
+        cancel_event=job.cancel_event,
+        on_popen=_set_proc,
     )
     return result(download=out, summary={"كلمة المرور": password})
 
-
-def _run_extract_rar(job: Job) -> dict:
-    out = job.out("extracted.zip")
-    count = extract_rar_to_zip(job.source(), out)
-    return result(download=out, summary={"عدد الملفات": count})
+# def _run_extract_rar(job: Job) -> dict:
+#     out = job.out("extracted.zip")
+#     count = extract_rar_to_zip(job.source(), out)
+#     return result(download=out, summary={"عدد الملفات": count})
 
 # What the page renders for each service: the upload field and extra inputs.
 FORMS: dict[str, dict] = {
@@ -610,8 +666,53 @@ FORMS: dict[str, dict] = {
             "label": "ملفات Word بصيغة DOCX (كل ملف صف في Excel)",
         }
     },
-    "pass_break": {"files": {"accept": ".rar", "label": "ملف rar"}},
+    # "pass_break": {"files": {"accept": ".rar", "label": "ملف rar"}},
     "extract_rar": {"files": {"accept": ".rar", "label": "أرشيف RAR"}},
+    "pass_break": {
+        "files": {"accept": ".rar", "label": "ملف rar"},
+        "fields": [
+            {
+                "key": "min_len",
+                "label": "الحد الأدنى للطول (min_len)",
+                "type": "number",
+                "value": "6",
+                "min": "1",
+            },
+            {
+                "key": "max_len",
+                "label": "الحد الأقصى للطول (max_len)",
+                "type": "number",
+                "value": "10",
+                "min": "1",
+            },
+            {
+                "key": "use_lower",
+                "label": "أحرف صغيرة (a-z)",
+                "type": "checkbox",
+                "value": "1",
+                "checked": True,
+            },
+            {
+                "key": "use_upper",
+                "label": "أحرف كبيرة (A-Z)",
+                "type": "checkbox",
+                "value": "1",
+            },
+            {
+                "key": "use_digits",
+                "label": "أرقام (0-9)",
+                "type": "checkbox",
+                "value": "1",
+                "checked": True,
+            },
+            {
+                "key": "use_symbols",
+                "label": "رموز خاصة (!@#...)",
+                "type": "checkbox",
+                "value": "1",
+            },
+        ],
+    },
 }
 
 RUNNERS = {
@@ -638,7 +739,7 @@ RUNNERS = {
     "colornote_to_html": _run_colornote,
     "word_to_excel": _run_word_to_excel,
     "pass_break": _run_pass_break,
-    "extract_rar": _run_extract_rar,
+    # "extract_rar": _run_extract_rar,
 }
 
 NEEDS_GEMINI = {"text_editor", "voice_to_formal", "pptx_deck"}
@@ -1152,6 +1253,8 @@ PAGE = r"""<!doctype html>
     .picked-item { padding:6px 8px; }
   }
   @media (prefers-reduced-motion: reduce) { * { transition:none !important; animation:none !important; } }
+  .checkbox-row { display:flex; align-items:center; gap:8px; cursor:pointer; }
+  .checkbox-row input { width:auto; }
 </style>
 </head>
 <body>
@@ -1326,14 +1429,23 @@ function drawForm() {
       for (const [value, text] of f.options) input.append(el("option", { value, textContent: text }));
     } else if (f.type === "textarea") {
       input = el("textarea");
+    } else if (f.type === "number") {
+      input = el("input", { type: "number" });
+      if (f.min != null) input.min = f.min;
+      if (f.max != null) input.max = f.max;
+    } else if (f.type === "checkbox") {
+      input = el("input", { type: "checkbox", value: f.value || "1" });
+      if (f.checked) input.checked = true;
     } else {
       input = el("input", { type: f.type === "password" ? "password" : "text" });
     }
     input.name = f.key;
-    if (f.value) input.value = f.value;
+    if (f.type !== "checkbox" && f.value != null) input.value = f.value;
     if (f.placeholder) input.placeholder = f.placeholder;
     if (f.required) input.required = true;
-    const label = el("label", {}, labelText(f.label, f.required), input);
+    const label = f.type === "checkbox"
+      ? el("label", { className: "checkbox-row" }, input, labelText(f.label, f.required))
+      : el("label", {}, labelText(f.label, f.required), input);
     if (f.only_for) { label.dataset.onlyFor = f.only_for; label.hidden = true; }
     form.append(label);
   }
@@ -1530,16 +1642,45 @@ async function run(event) {
     pickerMessage(TOUCH ? "اختر ملفًا أولًا." : "اختر ملفًا أولًا، أو اسحبه إلى المربع.");
     return;
   }
+
+  const jobId = (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + "-" + Math.random().toString(16).slice(2));
   const body = new FormData(form);
   body.delete("files");
   for (const file of picked) body.append("files", file, file.name);  // in the order shown
   body.append("service", current.id);
-  go.disabled = true; goLabel.textContent = "جارٍ التنفيذ...";
+  body.append("job_id", jobId);
+
+  go.disabled = true;
+  goLabel.textContent = "جارٍ التنفيذ...";
+
+  const stopBtn = el("button", {
+    type: "button",
+    className: "btn btn-danger",
+    textContent: "إيقاف العملية",
+    style: "margin-inline-start:10px"
+  });
+  let stopping = false;
+  stopBtn.onclick = async () => {
+    if (stopping) return;
+    stopping = true;
+    stopBtn.disabled = true;
+    stopBtn.textContent = "جارٍ الإيقاف...";
+    try {
+      await fetch("api/cancel", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ job_id: jobId }),
+      });
+    } catch (_) {}
+  };
+  go.after(stopBtn);
+
   const out = $("out");
   out.hidden = false;
   out.innerHTML = "";
   out.append(el("h2", { textContent: "النتيجة" }),
     el("div", { className: "empty", textContent: "جارٍ التنفيذ، قد يستغرق الأمر بعض الوقت." }));
+
   try {
     const res = await fetch("api/run", { method: "POST", body });
     show(await res.json());
@@ -1548,7 +1689,9 @@ async function run(event) {
     out.append(el("h2", { textContent: "النتيجة" }),
       el("div", { className: "status-box error", textContent: "تعذّر الاتصال بالخادم: " + err }));
   } finally {
-    go.disabled = false; goLabel.textContent = "شغّل الخدمة";
+    stopBtn.remove();
+    go.disabled = false;
+    goLabel.textContent = "شغّل الخدمة";
   }
 }
 
@@ -1663,17 +1806,48 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     def do_POST(self) -> None:
-        if urlparse(self.path).path != "/api/run":
+        path = urlparse(self.path).path
+        if path == "/api/cancel":
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            try:
+                body = json.loads(raw.decode("utf-8"))
+            except Exception:
+                body = {}
+            job_id = str(body.get("job_id") or "").strip()
+
+            cancelled = False
+            with ACTIVE_JOBS_LOCK:
+                entry = ACTIVE_JOBS.get(job_id)
+                if entry is not None:
+                    cancelled = True
+                    ev = entry.get("cancel_event")
+                    if ev is not None:
+                        ev.set()
+                    proc = entry.get("proc")
+                    if proc is not None and proc.poll() is None:
+                        try:
+                            proc.terminate()
+                        except Exception:
+                            pass
+
+            self._json({"ok": True, "cancelled": cancelled})
+            return
+
+        if path != "/api/run":
             self._json({"error": "not found"}, 404)
             return
+
         length = int(self.headers.get("Content-Length") or 0)
         if length > MAX_BODY_BYTES:
             self._json({"ok": False, "error": "حجم الرفع أكبر من الحد المسموح."}, 413)
             return
+
         params, uploads = parse_multipart(
             self.headers.get("Content-Type", ""), self.rfile.read(length)
         )
         service_id = params.pop("service", "")
+        job_id = (params.pop("job_id", "") or uuid.uuid4().hex).strip()
         runner = RUNNERS.get(service_id)
         if runner is None:
             self._json({"ok": False, "error": f"خدمة غير معروفة: {service_id}"}, 400)
@@ -1690,9 +1864,25 @@ class Handler(BaseHTTPRequestHandler):
             target.write_bytes(payload)
             files.append((safe, target))
 
+        cancel_event = threading.Event()
+        with ACTIVE_JOBS_LOCK:
+            ACTIVE_JOBS[job_id] = {"cancel_event": cancel_event, "proc": None}
+
         started = time.perf_counter()
         try:
-            produced = runner(Job(work, files, params))
+            produced = runner(
+                Job(work, files, params, job_id=job_id, cancel_event=cancel_event)
+            )
+        except PassCancelledError as error:
+            self._json(
+                {
+                    "ok": False,
+                    "cancelled": True,
+                    "error": str(error) or "تم إيقاف العملية بناءً على طلب المستخدم.",
+                    "ms": round((time.perf_counter() - started) * 1000),
+                }
+            )
+            return
         except Exception as error:
             self._json(
                 {
@@ -1703,6 +1893,9 @@ class Handler(BaseHTTPRequestHandler):
                 }
             )
             return
+        finally:
+            with ACTIVE_JOBS_LOCK:
+                ACTIVE_JOBS.pop(job_id, None)
 
         payload = {
             "ok": True,
